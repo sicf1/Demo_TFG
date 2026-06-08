@@ -13,6 +13,7 @@ import os
 
 import joblib
 import numpy as np
+import pandas as pd
 import matplotlib.pyplot as plt
 import shap
 import streamlit as st
@@ -67,7 +68,18 @@ def cargar_artefacto(path):
 def construir_explicador(_pipeline, _background):
     # Se explica la probabilidad de la clase HCQ del pipeline completo,
     # de modo que las contribuciones se expresan sobre la entrada real.
-    f = lambda x: _pipeline.predict_proba(x)[:, 1]
+    def f(x):
+        # SHAP a veces pasa arrays numpy en las llamadas; el pipeline
+        # (y en particular IterativeImputer) fue ajustado con nombres
+        # de características, así que convertimos arrays a DataFrame
+        # usando las columnas del background cuando sea posible.
+        if isinstance(x, np.ndarray):
+            cols = getattr(_background, "columns", None)
+            if cols is None:
+                cols = features
+            x = pd.DataFrame(x, columns=cols)
+        return _pipeline.predict_proba(x)[:, 1]
+
     return shap.KernelExplainer(f, _background)
 
 
@@ -168,6 +180,13 @@ st.sidebar.metric("Umbral activo", f"{umbral:.3f}".replace(".", ","))
 
 usar_mediana = st.sidebar.button("Cargar valores de ejemplo (medianas)")
 
+# Si se pulsa el botón, volcar las medianas al session_state para que
+# los controles `number_input` se actualicen automáticamente.
+if usar_mediana:
+    for _f in features:
+        s_ = stats[_f]
+        st.session_state[_f] = float(s_["median"])
+
 # --- Formulario de entrada
 st.subheader("Características OCTA")
 st.caption("Introduce los valores de las características seleccionadas. "
@@ -178,9 +197,12 @@ cols = st.columns(3)
 for i, f in enumerate(features):
     s = stats[f]
     with cols[i % 3]:
+        default_val = float(s["median"])
+        # Si existe en session_state (por ejemplo tras pulsar el botón),
+        # usar ese valor; en caso contrario, usar la mediana por defecto.
         valores[f] = st.number_input(
             FEATURE_LABELS.get(f, f),
-            value=float(s["median"]),
+            value=st.session_state.get(f, default_val),
             help=f"{f}\nRango observado: {s['min']:.2f} – {s['max']:.2f}",
             format="%.3f",
             key=f,
@@ -192,7 +214,36 @@ predecir = st.button("Predecir", type="primary", use_container_width=True)
 # Predicción y explicación
 # -----------------------------------------------------------------------------
 if predecir:
-    x = np.array([[valores[f] for f in features]], dtype=float)
+    # Crear un DataFrame con los mismos nombres de columnas usados en entrenamiento
+    x = pd.DataFrame([[valores[f] for f in features]], columns=features)
+
+    # Validar que las columnas proporcionadas coinciden con las que espera el pipeline.
+    expected = getattr(pipeline, "feature_names_in_", None)
+    if expected is None:
+        expected = list(features)
+    else:
+        expected = list(expected)
+    provided = list(x.columns)
+
+    if provided != expected:
+        missing = [c for c in expected if c not in provided]
+        extra = [c for c in provided if c not in expected]
+        order_mismatch = (not missing and not extra) and (provided != expected)
+
+        st.error("Desajuste en los nombres de las características de entrada.")
+        st.write("Características esperadas:", ", ".join(expected))
+        st.write("Características proporcionadas:", ", ".join(provided))
+        detalles = []
+        if missing:
+            detalles.append("Faltan: " + ", ".join(missing))
+        if extra:
+            detalles.append("Extra: " + ", ".join(extra))
+        if order_mismatch:
+            detalles.append("El orden de las columnas no coincide con el esperado.")
+        if detalles:
+            st.write("Detalle: ", "; ".join(detalles))
+        st.stop()
+
     prob = float(pipeline.predict_proba(x)[0, 1])
     es_hcq = prob >= umbral
 
